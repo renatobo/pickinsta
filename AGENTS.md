@@ -10,7 +10,7 @@
 ## Common Commands
 
 - `make test` runs the pytest suite.
-- `make lint` runs Ruff checks on `src` and `tests`.
+- `make lint` runs Ruff checks across the checkout.
 - `make format` runs Ruff formatting on `src` and `tests`.
 - `make check` runs `lint` and `test`.
 - `make pre-commit-install` installs the pre-commit hooks.
@@ -28,6 +28,6 @@
 
 ## Notes
 
-- CI runs on Python 3.10, 3.11, 3.12, and 3.13 with `make lint` and `make test`.
+- CI runs on Python 3.11, 3.12, 3.13, and 3.14 with Ruff and pytest. Python 3.14 also runs coverage and offline performance checks.
 - Manual benchmark scripts live under `tests/benchmarks/` and are not part of the standard pytest run.
 - If a workflow detail is unclear, prefer a short TODO over inventing new repo guidance.

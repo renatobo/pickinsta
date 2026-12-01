@@ -4,18 +4,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import statistics
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import pickinsta.ig_image_selector as selector
 from pickinsta.ig_image_selector import ImageScore
-
 
 DEFAULT_OLLAMA_MODELS = [
     "qwen3-vl:8b",
@@ -32,6 +33,7 @@ class BenchmarkVariant:
     scorer: str  # ollama | claude
     model: str
     yolo_enabled: bool
+    prompt_variant: str = "default"
 
 
 @dataclass
@@ -84,6 +86,52 @@ def _clone_candidates(candidates: list[ImageScore]) -> list[ImageScore]:
     ]
 
 
+def _image_set_hash(candidates: list[ImageScore]) -> str:
+    entries = sorted(
+        (str(p := item.source_path or item.path), p.stat().st_size) for item in candidates
+    )
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()[:16]
+
+
+@dataclass
+class BenchmarkStore:
+    """Persistent JSON store of RunMetrics keyed on variant config + image set."""
+
+    path: Path
+
+    def _variant_key(self, variant: BenchmarkVariant) -> str:
+        return f"{variant.scorer}|{variant.model}|{variant.yolo_enabled}|{variant.prompt_variant}"
+
+    def _load_raw(self) -> dict:
+        if self.path.exists():
+            try:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                return {}
+        return {}
+
+    def get_cached_metrics(
+        self, variant: BenchmarkVariant, image_set_hash: str
+    ) -> list[RunMetrics] | None:
+        entry = self._load_raw().get(self._variant_key(variant))
+        if entry and entry.get("image_set_hash") == image_set_hash:
+            return [RunMetrics(**r) for r in entry["runs"]]
+        return None
+
+    def store_metrics(
+        self, variant: BenchmarkVariant, metrics: list[RunMetrics], image_set_hash: str
+    ) -> None:
+        data = self._load_raw()
+        data[self._variant_key(variant)] = {
+            "variant": asdict(variant),
+            "runs": [asdict(m) for m in metrics],
+            "image_set_hash": image_set_hash,
+            "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
 def _failed_item(item: ImageScore) -> bool:
     text = (item.one_line or "").lower()
     markers = [
@@ -98,6 +146,30 @@ def _failed_item(item: ImageScore) -> bool:
 
 def _md_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").strip()
+
+
+_VISION_KEYS = ("subject_clarity", "lighting", "color_pop", "emotion", "scroll_stop", "crop_4x5")
+
+
+def _compute_sdi(ranked_rows: list[dict]) -> float:
+    """Score Differentiation Index: mean stdev of 6 criteria across images."""
+    stdevs: list[float] = []
+    for row in ranked_rows:
+        scores = [row.get(k) for k in _VISION_KEYS]
+        nums = [float(s) for s in scores if s != "" and s is not None]
+        if len(nums) >= 2:
+            stdevs.append(statistics.stdev(nums))
+    return statistics.fmean(stdevs) if stdevs else 0.0
+
+
+def _count_unique_tuples(ranked_rows: list[dict]) -> int:
+    """Count distinct (s1,s2,s3,s4,s5,s6) score combos across images."""
+    tuples = set()
+    for row in ranked_rows:
+        scores = tuple(row.get(k, "") for k in _VISION_KEYS)
+        if any(s != "" and s is not None for s in scores):
+            tuples.add(scores)
+    return len(tuples)
 
 
 def _ranked_rows(ranked: list[ImageScore]) -> list[dict]:
@@ -125,7 +197,9 @@ def _ranked_rows(ranked: list[ImageScore]) -> list[dict]:
     return rows
 
 
-def _run_once(*, candidates: list[ImageScore], src: Path, scorer: str) -> tuple[float, list[dict], int]:
+def _run_once(
+    *, candidates: list[ImageScore], src: Path, scorer: str
+) -> tuple[float, list[dict], int]:
     run_candidates = _clone_candidates(candidates)
     t0 = time.perf_counter()
     ranked = selector.batch_vision_score(
@@ -214,12 +288,17 @@ def _write_report(
     for metric in all_metrics:
         grouped.setdefault(metric.variant_label, []).append(metric)
 
-    summary_rows: list[tuple[str, str, str, str, float, float, float, float]] = []
+    first_runs = _first_run_by_variant(all_metrics)
+
+    summary_rows: list[tuple[str, str, str, str, float, float, float, float, float, int]] = []
     for variant in variants:
         metrics = grouped.get(variant.label, [])
         if not metrics:
             continue
         avg_sec = _avg([m.sec_per_image for m in metrics])
+        first_run = first_runs.get(variant.label)
+        sdi = _compute_sdi(first_run.ranked_rows) if first_run else 0.0
+        unique = _count_unique_tuples(first_run.ranked_rows) if first_run else 0
         summary_rows.append(
             (
                 variant.label,
@@ -230,6 +309,8 @@ def _write_report(
                 _avg([m.images_per_min for m in metrics]),
                 _avg([m.duration_sec for m in metrics]),
                 _avg([float(m.failed_count) for m in metrics]),
+                sdi,
+                unique,
             )
         )
     summary_rows.sort(key=lambda row: row[4])
@@ -250,13 +331,26 @@ def _write_report(
     lines.append("")
     lines.append("## Speed Summary")
     lines.append("")
-    lines.append("| Variant | Scorer | Model | YOLO | Avg sec/img | Avg imgs/min | Avg duration (s) | Avg failures/run | Speed vs fastest |")
-    lines.append("|---|---|---|---|---:|---:|---:|---:|---:|")
-    for label, scorer_name, model, yolo, sec_img, img_min, duration, failures in summary_rows:
+    lines.append(
+        "| Variant | Scorer | Model | YOLO | Avg sec/img | Avg imgs/min | Avg duration (s) | Avg failures/run | SDI | Unique tuples | Speed vs fastest |"
+    )
+    lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for (
+        label,
+        scorer_name,
+        model,
+        yolo,
+        sec_img,
+        img_min,
+        duration,
+        failures,
+        sdi,
+        unique,
+    ) in summary_rows:
         speed_factor = (sec_img / fastest_sec_per_img) if fastest_sec_per_img > 0 else 0.0
         lines.append(
             f"| {_md_escape(label)} | {scorer_name} | {_md_escape(model)} | {yolo} | "
-            f"{sec_img:.2f} | {img_min:.2f} | {duration:.2f} | {failures:.2f} | {speed_factor:.2f}x |"
+            f"{sec_img:.2f} | {img_min:.2f} | {duration:.2f} | {failures:.2f} | {sdi:.2f} | {unique} | {speed_factor:.2f}x |"
         )
 
     lines.append("")
@@ -271,14 +365,15 @@ def _write_report(
                 f"{m.sec_per_image:.2f} | {m.images_per_min:.2f} | {m.failed_count} |"
             )
 
-    first_runs = _first_run_by_variant(all_metrics)
     if first_runs:
         lines.append("")
         lines.append("## Image-by-Image Score Comparison (Run 1)")
         lines.append("")
         variant_labels = [v.label for v in variants if v.label in first_runs]
         images = sorted({row["filename"] for m in first_runs.values() for row in m.ranked_rows})
-        header = "| Image |" + "".join([f" {_md_escape(v)} final | {_md_escape(v)} rank |" for v in variant_labels])
+        header = "| Image |" + "".join(
+            [f" {_md_escape(v)} final | {_md_escape(v)} rank |" for v in variant_labels]
+        )
         sep = "|---|" + "".join(["---:|---:|" for _ in variant_labels])
         lines.append(header)
         lines.append(sep)
@@ -304,7 +399,9 @@ def _write_report(
         lines.append("")
         lines.append(f"### {variant.label}")
         lines.append("")
-        lines.append("| Rank | Image | Final | Tech | Vision | Subject | Light | Color | Emotion | Scroll | Crop | Failed | One line |")
+        lines.append(
+            "| Rank | Image | Final | Tech | Vision | Subject | Light | Color | Emotion | Scroll | Crop | Failed | One line |"
+        )
         lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
         for row in run.ranked_rows:
             lines.append(
@@ -385,6 +482,20 @@ def parse_args() -> argparse.Namespace:
         default="docs/ollama-model-benchmark-report.md",
         help="Output Markdown report path (default: docs/ollama-model-benchmark-report.md).",
     )
+    parser.add_argument(
+        "--results-file",
+        default=None,
+        help=(
+            "Path to a JSON file for persisting benchmark results across runs. "
+            "Cached variants are skipped and loaded from this file instead of recomputed. "
+            "New results are merged back in."
+        ),
+    )
+    parser.add_argument(
+        "--rescore",
+        action="store_true",
+        help="Ignore cached results in --results-file and recompute all variants.",
+    )
     return parser.parse_args()
 
 
@@ -405,6 +516,7 @@ def _build_variants(args: argparse.Namespace, models: list[str]) -> list[Benchma
                     scorer="ollama",
                     model=model,
                     yolo_enabled=yolo_enabled,
+                    prompt_variant="claude+system",
                 )
             )
 
@@ -443,7 +555,7 @@ def main() -> None:
     resized, source_map = selector.resize_for_processing(src, work)
     if not resized:
         raise SystemExit("No images found to benchmark.")
-    unique = selector.deduplicate(resized)
+    unique, _ = selector.deduplicate(resized)
     scored = selector.batch_technical_score(unique, source_map=source_map)
 
     if args.all:
@@ -454,11 +566,26 @@ def main() -> None:
     if not candidates:
         raise SystemExit("No candidates selected for benchmark.")
 
+    store = (
+        BenchmarkStore(Path(args.results_file).expanduser().resolve())
+        if args.results_file
+        else None
+    )
+    image_set_hash = _image_set_hash(candidates)
+
     print(
         f"🧪 Benchmarking {len(variants)} variant(s) on {len(candidates)} candidates, {args.runs} run(s) each"
     )
+    if store:
+        print(f"📦 Results store: {store.path}")
     all_metrics: list[RunMetrics] = []
     for idx, variant in enumerate(variants, start=1):
+        if store and not args.rescore:
+            cached = store.get_cached_metrics(variant, image_set_hash)
+            if cached:
+                print(f"⚡ Variant {idx}/{len(variants)}: {variant.label} — loaded from cache")
+                all_metrics.extend(cached)
+                continue
         print(f"➡️  Variant {idx}/{len(variants)}: {variant.label}")
         metrics = _benchmark_variant(
             variant=variant,
@@ -468,6 +595,8 @@ def main() -> None:
             warmup=warmup,
         )
         all_metrics.extend(metrics)
+        if store:
+            store.store_metrics(variant, metrics, image_set_hash)
 
     _write_report(
         report_path=report_path,
