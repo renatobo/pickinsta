@@ -195,6 +195,7 @@ Current flags implemented in [`src/pickinsta/cli.py`](src/pickinsta/cli.py):
 - `--all`: score all Stage 2 candidates
 - `--claude-model`: override Claude model
 - `--claude-crop-first`: pre-crop to 1080x1440 before Claude scoring
+- `--max-per-rider 2` or `--max-per-rider 3`: cap photos per visually matched foreground rider and fill remaining slots from the scored candidates. The default is unlimited. This option uses the local YOLO and CLIP extras with any scorer. It compares rider/bike appearance and colors, so gear changes can split a rider and similar liveries can merge riders. In recursive mode the cap applies per leaf folder. The selection JSON includes the inferred `rider_group`; unassigned images remain eligible individually.
 - `--rescore`: ignore cached vision results
 - `--dedup-only`: emit unique-image outputs after dedup without ranking
 - `--recursive`: process each leaf subfolder under the input folder and build a recursive summary
@@ -209,7 +210,7 @@ High-level stages:
 2. Stage 1: deduplicate bursts with perceptual hash, histogram checks, temporal grouping, and feature verification.
 3. Stage 2: compute technical quality metrics.
 4. Stage 3: run the selected vision scorer on the top technical candidates or all candidates.
-5. Stage 4: generate 1080x1440 smart crops, plus HD and full variants.
+5. Stage 4: generate 1080-pixel-wide smart crops, plus HD and full variants.
 6. Finalize ranked reports and an HTML gallery.
 
 Score blend:
@@ -222,7 +223,7 @@ final_score = 0.3 * technical_composite + 0.7 * vision_normalized
 
 For each selected image, `pickinsta` writes:
 
-- `NN_cropped_<stem>.jpg`: ranked 1080x1440 portrait output
+- `NN_cropped_<stem>.jpg`: ranked crop, normally 1080x1440. When the detected subject and its margins cannot fit, the crop adapts its aspect ratio using only the source image. It reserves about 10% of subject width on each side and 20% ahead when direction is known, subject to the original frame edges
 - `NN_hd_<stem>.jpg`: resized work-copy version
 - `NN_full_<stem>.<ext>`: original source file copy
 
@@ -302,7 +303,8 @@ If `td6_best` only contains raw input folders, run `pickinsta` on those folders 
 
 ### CLIP
 
-- Runs locally.
+- Uses the Apple GPU automatically when PyTorch MPS is available, with CPU scoring on other systems.
+- Each successful CLIP score is checkpointed in `.clip-scores/` in the work folder. After an interruption, rerun the same command with the same work folder to reuse completed scores. Use `--rescore` to refresh them.
 - Requires first-run model downloads from Hugging Face.
 - `HF_TOKEN` is optional but helps avoid rate limits and warnings.
 

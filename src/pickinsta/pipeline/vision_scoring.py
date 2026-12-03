@@ -1,5 +1,7 @@
 """Batch coordination for CLIP, Claude, and Ollama scoring."""
 
+import hashlib
+import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -9,8 +11,10 @@ from types import ModuleType
 from typing import Any, Callable, Optional
 from urllib.request import Request
 
+from pickinsta.clip_scorer import BAD_PROMPTS, CLIP_MODEL, CLIP_SCORE_VERSION, GOOD_PROMPTS
 from pickinsta.config import DEFAULT_ACCOUNT_CONTEXT, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL
 from pickinsta.events import console_event
+from pickinsta.infrastructure.vision_cache import load_vision_score, save_vision_score
 from pickinsta.models import ImageScore
 from pickinsta.vision.schema import normalize_vision_payload
 
@@ -154,18 +158,10 @@ def batch_vision_score(
     claude_api_calls = 0
     if scorer == "clip":
         resolve_optional_hf_token(search_dir=env_search_dir)
-        print("  Loading CLIP model (first run downloads ~1.7GB)...")
-        try:
-            clip_model, clip_processor = load_clip_model()
-        except Exception as e:
-            print(f"  ⚠ CLIP unavailable: {e}")
-            print(f"  💡 {_clip_setup_hint(e)}")
-            print("  ↪ Falling back to technical-only ranking for this run.")
-            for item in candidates:
-                item.final_score = item.technical.get("composite", 0.0)
-                item.one_line = "CLIP unavailable — ranked by technical score only"
-            candidates.sort(key=lambda x: x.final_score, reverse=True)
-            return candidates
+        clip_prompt_hash = hashlib.sha256(
+            json.dumps([GOOD_PROMPTS, BAD_PROMPTS]).encode()
+        ).hexdigest()
+        clip_init_failed = False
     elif scorer == "claude":
         claude_api_key = resolve_anthropic_api_key(search_dir=env_search_dir)
         try:
@@ -569,9 +565,56 @@ def batch_vision_score(
 
         for item in score_iter:
             try:
-                item.vision = normalize_vision_payload(
-                    score_with_clip(item.path, clip_model, clip_processor)
-                )
+                identity = None
+                cached = None
+                try:
+                    digest = _file_sha256(item.path)
+                    identity = dict(
+                        source_path=item.path,
+                        cache_path=item.path.parent / ".clip-scores" / f"{digest}.json",
+                        schema_version=CLIP_SCORE_VERSION,
+                        source_sha256=digest,
+                        scorer="clip",
+                        model=CLIP_MODEL,
+                        prompt_sha256=clip_prompt_hash,
+                    )
+                    if not rescore:
+                        cached = load_vision_score(**identity)
+                        if cached is not None:
+                            cached = normalize_vision_payload(cached) if "total" in cached else None
+                except (OSError, ValueError) as error:
+                    cached = None
+                    progress_write(f"  ⚠ CLIP checkpoint unavailable for {item.path.name}: {error}")
+                if cache_observer:
+                    cache_observer(cached is not None)
+                if cached is None:
+                    if clip_model is None and not clip_init_failed:
+                        try:
+                            clip_model, clip_processor = load_clip_model()
+                        except Exception as error:
+                            clip_init_failed = True
+                            progress_write(
+                                f"  ⚠ CLIP unavailable: {error}. {_clip_setup_hint(error)}"
+                            )
+                    if clip_init_failed:
+                        item.final_score = item.technical.get("composite", 0.0)
+                        item.one_line = "CLIP unavailable — ranked by technical score only"
+                        failed += 1
+                        if failure_observer:
+                            failure_observer(item.path, scorer, item.one_line)
+                        continue
+                    item.vision = normalize_vision_payload(
+                        score_with_clip(item.path, clip_model, clip_processor)
+                    )
+                    if identity is not None:
+                        try:
+                            save_vision_score(**identity, vision=item.vision)
+                        except OSError as error:
+                            progress_write(
+                                f"  ⚠ CLIP checkpoint write failed for {item.path.name}: {error}"
+                            )
+                else:
+                    item.vision = cached
                 vision_normalized = item.vision.get("total", 30) / 60.0
                 item.final_score = item.technical["composite"] * 0.3 + vision_normalized * 0.7
                 item.one_line = item.vision.get("one_line", "")

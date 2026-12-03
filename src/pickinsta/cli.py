@@ -132,12 +132,21 @@ Examples:
             "structure in the output, and build a recursive summary report."
         ),
     )
+    parser.add_argument(
+        "--max-per-rider",
+        type=int,
+        metavar="N",
+        help="Keep at most N photos per visually matched foreground rider (e.g. 2 or 3).",
+    )
     return parser
 
 
 def _validate(parser: _HelpOnErrorArgumentParser, args: argparse.Namespace) -> None:
     if args.recursive and args.dedup_only:
         parser.error("--recursive cannot be combined with --dedup-only")
+    if args.max_per_rider is not None:
+        if args.max_per_rider < 1 or args.dedup_only:
+            parser.error("--max-per-rider requires a positive limit and ranked selection")
     if args.top < 1:
         parser.error(f"--top must be >= 1, got {args.top}")
     if not 0.0 <= args.vision_pct <= 1.0:
@@ -172,6 +181,7 @@ def main(
         output_folder=args.output,
         work_folder=args.work,
         top_n=args.top,
+        **({"max_per_rider": args.max_per_rider} if args.max_per_rider is not None else {}),
         scorer=args.scorer,
         vision_candidates_pct=args.vision_pct,
         claude_model=args.claude_model,

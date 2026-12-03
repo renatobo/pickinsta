@@ -23,6 +23,7 @@ from pickinsta.pipeline.crop_geometry import (
     _ideal_subject_y,
     _score_crop_candidate,
     _subject_side_gap_ratios,
+    rider_profile_direction,
 )
 
 print = partial(console_event, "cropping")
@@ -95,12 +96,13 @@ def smart_crop(
     image_path: Path,
     output_path: Path,
     out_w: int = OUTPUT_WIDTH,
-    out_h: int = OUTPUT_HEIGHT,
+    out_h: int | None = None,
     debug: bool = False,
     save_debug: bool = False,
     use_yolo: bool = True,
     meta_out: Optional[dict[str, object]] = None,
     *,
+    facing_override: str | None = None,
     detector: Callable[..., object] | None = None,
     guess_facing: Callable[..., str] = _guess_facing_direction,
     expand_bbox: Callable[..., tuple[int, int, int, int]] = _expand_subject_bbox,
@@ -115,6 +117,9 @@ def smart_crop(
       4. Generate candidate crop windows and score each.
       5. Select the highest-scoring crop that keeps the subject intact.
     """
+    adaptive = out_h is None
+    if adaptive:
+        out_h = OUTPUT_HEIGHT
     if out_w <= 0 or out_h <= 0:
         raise ValueError("output dimensions must be positive")
     img = cv2.imread(str(image_path))
@@ -182,6 +187,10 @@ def smart_crop(
 
     if detection_method.startswith("yolo"):
         facing = guess_facing(img, *raw_bbox) if raw_bbox is not None else "unknown"
+        if class_name == "rider_motorcycle" and raw_bbox and sw >= 1.2 * sh:
+            facing = rider_profile_direction(img, raw_bbox)
+        if facing_override in {"left", "right"}:
+            facing = facing_override
         sx, sy, sw, sh = expand_bbox(
             sx,
             sy,
@@ -225,7 +234,8 @@ def smart_crop(
     shot_type = _classify_shot_type(subject_area_ratio)
 
     # --- Step 3: Determine facing direction and ideal placement ---
-    facing = guess_facing(img, sx, sy, sw, sh)
+    if class_name != "rider_motorcycle" and facing_override is None:
+        facing = guess_facing(img, sx, sy, sw, sh)
     ideal_x_norm = _ideal_subject_x(facing, shot_type)
     ideal_y_norm = _ideal_subject_y(shot_type)
 
@@ -241,7 +251,28 @@ def smart_crop(
     crop_w = w
     crop_h = h
 
-    if abs(current_ratio - target_ratio) < 0.01:
+    # Reserve real background on each side, giving a moving subject more lead room.
+    breathing_window = None
+    if adaptive and raw_bbox is not None:
+        rx, ry, rw, rh = raw_bbox
+        left_gap = 0.20 if facing == "left" else 0.10
+        right_gap = 0.20 if facing == "right" else 0.10
+        left = max(0, rx - round(rw * left_gap))
+        right = min(w, rx + rw + round(rw * right_gap))
+        top = max(0, ry - round(rh * 0.10))
+        bottom = min(h, ry + rh + round(rh * 0.10))
+        if right - left > h * target_ratio:
+            breathing_window = (left, 0, right - left, h)
+        elif bottom - top > w / target_ratio:
+            breathing_window = (0, top, w, bottom - top)
+    if breathing_window:
+        crop_origin_x, crop_origin_y, crop_w, crop_h = breathing_window
+        cropped = img[
+            crop_origin_y : crop_origin_y + crop_h, crop_origin_x : crop_origin_x + crop_w
+        ]
+        out_h = max(1, round(out_w * crop_h / crop_w))
+        selected_candidate_name = "subject_with_breathing_room"
+    elif abs(current_ratio - target_ratio) < 0.01:
         # Already the right ratio — no crop needed
         cropped = img
     elif current_ratio > target_ratio:
@@ -300,7 +331,13 @@ def smart_crop(
         if sw > new_w:
             # Close-up subjects are often quasi-symmetric in the detected box.
             # Direction inference is unstable here, so avoid one-sided crops.
-            if shot_type == "close-up":
+            if class_name == "rider_motorcycle" and raw_bbox and facing in {"left", "right"}:
+                rx, _, rw, _ = raw_bbox
+                # Anchor the leading wheel with a modest gap when both wheels cannot fit.
+                gap = round(new_w * 0.065)
+                start = rx - gap if facing == "left" else rx + rw + gap - new_w
+                best_name, best_x = "front_preserve", int(np.clip(start, 0, w - new_w))
+            elif shot_type == "close-up":
                 best_name, best_x = "ideal", ideal_x_start
             else:
                 best_name, best_x = "front_preserve", front_preserve_x_start

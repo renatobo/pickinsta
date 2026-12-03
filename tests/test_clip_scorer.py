@@ -16,6 +16,9 @@ class FakeTensor:
         assert dim == 1
         return self
 
+    def cpu(self):
+        return self
+
     def numpy(self):
         return self.values
 
@@ -32,14 +35,22 @@ def install_fake_torch(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(no_grad=NoGrad))
 
 
-def test_load_clip_model_uses_expected_pretrained_model(monkeypatch) -> None:
+@pytest.mark.parametrize("mps_available", [False, True])
+def test_load_clip_model_uses_expected_pretrained_model(monkeypatch, mps_available) -> None:
     calls = []
+    mps = types.SimpleNamespace(is_available=lambda: mps_available)
+    monkeypatch.setitem(
+        sys.modules, "torch", types.SimpleNamespace(backends=types.SimpleNamespace(mps=mps))
+    )
 
     class FakeModel:
         @classmethod
         def from_pretrained(cls, name):
             calls.append(("model", name))
-            return "model"
+            return cls()
+
+        def to(self, device):
+            calls.append(("to", device))
 
     class FakeProcessor:
         @classmethod
@@ -53,9 +64,12 @@ def test_load_clip_model_uses_expected_pretrained_model(monkeypatch) -> None:
         types.SimpleNamespace(CLIPModel=FakeModel, CLIPProcessor=FakeProcessor),
     )
 
-    assert clip_scorer.load_clip_model() == ("model", "processor")
+    model, processor = clip_scorer.load_clip_model()
+    assert isinstance(model, FakeModel)
+    assert processor == "processor"
     assert calls == [
         ("model", "openai/clip-vit-large-patch14"),
+        *([("to", "mps")] if mps_available else []),
         ("processor", "openai/clip-vit-large-patch14"),
     ]
 
@@ -102,14 +116,15 @@ def test_score_with_clip_returns_expected_score_and_closes_image(tmp_path, monke
         assert images.label == "rgb"
         assert return_tensors == "pt"
         assert padding is True
-        return {"pixel_values": "pixels"}
+        return {"pixel_values": types.SimpleNamespace(to=lambda device: device)}
 
     def model(**inputs):
-        assert inputs == {"pixel_values": "pixels"}
+        assert inputs == {"pixel_values": "mps"}
         return types.SimpleNamespace(
             logits_per_image=FakeTensor([0.30, 0.20, 0.15, 0.15, 0.10, 0.10])
         )
 
+    model.device = "mps"
     result = clip_scorer.score_with_clip(image_path, model=model, processor=processor)
 
     assert result == {

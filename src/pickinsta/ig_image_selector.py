@@ -346,7 +346,7 @@ def smart_crop(
     image_path,
     output_path,
     out_w=OUTPUT_WIDTH,
-    out_h=OUTPUT_HEIGHT,
+    out_h=None,
     debug=False,
     save_debug=False,
     use_yolo=True,
@@ -410,6 +410,7 @@ def run_pipeline(
     rescore=False,
     worker_settings=None,
     _configure_opencv=True,
+    max_per_rider=None,
 ):
     return orchestration.run_pipeline(
         input_folder,
@@ -424,6 +425,7 @@ def run_pipeline(
         rescore,
         worker_settings,
         _configure_opencv,
+        max_per_rider=max_per_rider,
         collaborators=_facade_collaborators(),
     )
 
@@ -440,6 +442,7 @@ def run_pipeline_recursive(
     claude_crop_first=False,
     rescore=False,
     worker_settings=None,
+    max_per_rider=None,
 ):
     collaborators = orchestration.RecursiveCollaborators(
         resolve_workers=resolve_worker_settings,
@@ -461,6 +464,7 @@ def run_pipeline_recursive(
         claude_crop_first,
         rescore,
         worker_settings,
+        max_per_rider=max_per_rider,
         collaborators=collaborators,
     )
 

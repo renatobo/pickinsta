@@ -49,7 +49,7 @@ def test_extracted_templates_preserve_exact_gallery_output(tmp_path: Path) -> No
 
     assert rendered is not None
     assert hashlib.sha256(rendered.read_bytes()).hexdigest() == (
-        "3b1e2f5c0529da63b60e889661c626fc03e11c7d3c49abea5ccf81137952afd5"
+        "270d570b7aa676005174f39f6af16e8485b117a000237055f12488c5438ad190"
     )
 
 
@@ -72,7 +72,7 @@ def test_extracted_templates_preserve_exact_dedup_output(tmp_path: Path) -> None
     )
 
     assert hashlib.sha256((output / "index.html").read_bytes()).hexdigest() == (
-        "d003da58455584a42a36127761a8f8888507b8ab2ef7053f1148318d3c2bbf97"
+        "ba0892b8c12d24722a909242f1c1903f39125542b47175ba5afb41037168e1fd"
     )
 
 

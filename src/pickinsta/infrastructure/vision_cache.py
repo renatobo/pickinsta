@@ -21,9 +21,10 @@ def load_vision_score(
     model: str,
     prompt_sha256: str,
     scoring_options: Optional[dict] = None,
+    cache_path: Optional[Path] = None,
 ) -> Optional[dict]:
     """Load a score only when every result-affecting identity field matches."""
-    cache_file = cache_file_for_source(source_path)
+    cache_file = cache_path or cache_file_for_source(source_path)
     if not cache_file.exists():
         return None
 
@@ -59,6 +60,7 @@ def save_vision_score(
     prompt_sha256: str,
     vision: dict,
     scoring_options: Optional[dict] = None,
+    cache_path: Optional[Path] = None,
 ) -> None:
     """Persist one vision score with its complete cache identity."""
     payload = {
@@ -71,4 +73,6 @@ def save_vision_score(
         "scoring_options": scoring_options or {},
         "vision": vision,
     }
-    atomic_write_text(cache_file_for_source(source_path), json.dumps(payload, indent=2))
+    atomic_write_text(
+        cache_path or cache_file_for_source(source_path), json.dumps(payload, indent=2)
+    )

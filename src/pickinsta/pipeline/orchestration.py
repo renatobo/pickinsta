@@ -228,6 +228,7 @@ def run_pipeline_recursive(
     worker_settings: WorkerSettings | None = None,
     *,
     collaborators: RecursiveCollaborators,
+    max_per_rider: int | None = None,
 ) -> list[dict[str, Any]]:
     """Run the full pipeline for every leaf image folder under an input root."""
     settings = worker_settings or collaborators.resolve_workers()
@@ -267,6 +268,7 @@ def run_pipeline_recursive(
                 output_folder=str(output),
                 work_folder=str(work),
                 top_n=top_n,
+                **({"max_per_rider": max_per_rider} if max_per_rider is not None else {}),
                 scorer=scorer,
                 vision_candidates_pct=vision_candidates_pct,
                 claude_model=claude_model,

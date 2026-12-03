@@ -4,6 +4,7 @@ import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import pickinsta.ig_image_selector as selector
 from pickinsta.ig_image_selector import ImageScore
@@ -123,6 +124,37 @@ def test_batch_vision_score_clip_uses_weighted_formula_and_ranks(monkeypatch) ->
     assert ranked[0].final_score == 0.4 * 0.3 + (54 / 60.0) * 0.7
     assert ranked[1].final_score == 0.7 * 0.3 + (36 / 60.0) * 0.7
     assert ranked[0].one_line == "Excellent"
+
+
+def test_clip_resumes_after_interruption(tmp_path, monkeypatch):
+    paths = [tmp_path / "a.jpg", tmp_path / "b.jpg"]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    calls = []
+
+    def score(path, *_args):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return {"total": 42}
+
+    monkeypatch.setattr(selector, "load_clip_model", lambda: (object(), object()))
+    monkeypatch.setattr(selector, "score_with_clip", score)
+
+    def run(**kwargs):
+        return selector.batch_vision_score(
+            [ImageScore(path=p, technical={"composite": 0.5}) for p in paths], **kwargs
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    assert [item.vision["total"] for item in run()] == [42, 42]
+    assert calls == [paths[0], paths[1], paths[1]]
+    paths[0].write_bytes(b"changed")
+    run()
+    assert calls[3:] == [paths[0]]
+    run(rescore=True)
+    assert calls[4:] == paths
 
 
 def test_batch_vision_score_clip_falls_back_to_technical_on_model_error(monkeypatch) -> None:

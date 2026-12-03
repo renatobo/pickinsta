@@ -127,6 +127,28 @@ def _guess_facing_direction(img: np.ndarray, sx: int, sy: int, sw: int, sh: int)
     return "head-on"
 
 
+def rider_profile_direction(img: np.ndarray, bbox: tuple[int, int, int, int]) -> str:
+    """Estimate direction from the helmet and lower bike on broad side profiles."""
+    x, y, w, h = bbox
+    if w < 1.2 * h or h < 24:
+        return "unknown"
+    region = img[max(0, y) : y + h, max(0, x) : x + w]
+    if region.shape[:2] != (h, w):
+        return "unknown"
+    edges = cv2.Canny(cv2.cvtColor(region, cv2.COLOR_BGR2GRAY), 60, 160)
+    helmet = np.nonzero(edges[: max(1, int(h * 0.12))])[1]
+    lower = np.nonzero(edges[int(h * 0.55) : int(h * 0.70)])[1]
+    if min(helmet.size, lower.size) < 12:
+        return "unknown"
+    head = float(np.median(helmet)) / w
+    lean = head - float(np.median(lower)) / w
+    if abs(lean) >= 0.10:
+        return "right" if lean > 0 else "left"
+    if abs(head - 0.5) >= 0.06:
+        return "right" if head > 0.5 else "left"
+    return "unknown"
+
+
 def _ideal_subject_x(facing: str, shot_type: str) -> float:
     """Return ideal normalized x for the subject center, respecting lead room.
 

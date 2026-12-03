@@ -4,13 +4,32 @@ from pathlib import Path
 
 from PIL import Image
 
+CLIP_MODEL = "openai/clip-vit-large-patch14"
+# Increment when changing how prompt probabilities map to scores.
+CLIP_SCORE_VERSION = 1
+# Positive prompts (what we want)
+GOOD_PROMPTS = [
+    "a dramatic cinematic motorcycle photo with beautiful moody lighting",
+    "a stunning Ducati motorcycle rider in action on a scenic canyon road at sunset",
+    "a visually striking red motorcycle in low light with strong color contrast",
+    "an exciting motorcycle racing or cornering action shot",
+]
+# Negative prompts (what we don't want)
+BAD_PROMPTS = [
+    "a blurry poorly lit casual snapshot of people standing around motorcycles",
+    "a cluttered unfocused group photo with no clear subject in flat lighting",
+]
+
 
 def load_clip_model():
     """Load CLIP model (cached by transformers/hub after first call)."""
+    import torch
     from transformers import CLIPModel, CLIPProcessor
 
-    model = CLIPModel.from_pretrained("openai/clip-vit-large-patch14")
-    processor = CLIPProcessor.from_pretrained("openai/clip-vit-large-patch14")
+    model = CLIPModel.from_pretrained(CLIP_MODEL)
+    if torch.backends.mps.is_available():
+        model.to("mps")
+    processor = CLIPProcessor.from_pretrained(CLIP_MODEL)
     return model, processor
 
 
@@ -41,31 +60,18 @@ def score_with_clip(image_path: Path, model=None, processor=None) -> dict:
     if model is None or processor is None:
         model, processor = load_clip_model()
 
-    # Positive prompts (what we want)
-    good_prompts = [
-        "a dramatic cinematic motorcycle photo with beautiful moody lighting",
-        "a stunning Ducati motorcycle rider in action on a scenic canyon road at sunset",
-        "a visually striking red motorcycle in low light with strong color contrast",
-        "an exciting motorcycle racing or cornering action shot",
-    ]
-    # Negative prompts (what we don't want)
-    bad_prompts = [
-        "a blurry poorly lit casual snapshot of people standing around motorcycles",
-        "a cluttered unfocused group photo with no clear subject in flat lighting",
-    ]
-
-    all_prompts = good_prompts + bad_prompts
-
     # Close both the source image and the converted copy promptly. Large batches can
     # otherwise retain file descriptors until garbage collection runs.
     with Image.open(image_path) as source_image, source_image.convert("RGB") as image:
-        inputs = processor(text=all_prompts, images=image, return_tensors="pt", padding=True)
+        inputs = processor(
+            text=GOOD_PROMPTS + BAD_PROMPTS, images=image, return_tensors="pt", padding=True
+        )
     with torch.no_grad():
-        outputs = model(**inputs)
-    logits = outputs.logits_per_image.softmax(dim=1).numpy()[0]
+        outputs = model(**{name: tensor.to(model.device) for name, tensor in inputs.items()})
+    logits = outputs.logits_per_image.softmax(dim=1).cpu().numpy()[0]
 
-    good_score = logits[: len(good_prompts)].mean()
-    bad_score = logits[len(good_prompts) :].mean()
+    good_score = logits[: len(GOOD_PROMPTS)].mean()
+    bad_score = logits[len(GOOD_PROMPTS) :].mean()
     combined = float(good_score - bad_score)
 
     # Map to 0-60 scale to match Claude's total range

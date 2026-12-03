@@ -38,7 +38,7 @@ DEDUP_GALLERY_TEMPLATE = """\
     border: 2px solid transparent; transition: border-color .15s, transform .15s; }}
   .tile:hover {{ border-color: var(--accent); transform: scale(1.02); }}
   .tile.active {{ border-color: var(--gold); }}
-  .tile img {{ width: 100%; aspect-ratio: 3/4; object-fit: cover; display: block; }}
+  .tile img {{ width: 100%; height: auto; display: block; }}
   .tile-burst {{ position: absolute; bottom: 4px; left: 4px; background: rgba(0,0,0,.75);
     color: #81d4fa; font-size: .6rem; padding: 1px 5px; border-radius: 4px; }}
   .detail-panel {{ width: 400px; min-width: 400px; overflow-y: auto; background: var(--surface);
@@ -304,7 +304,7 @@ GALLERY_HTML_TEMPLATE = """\
   .tile:hover {{ outline-color: var(--accent); transform: scale(1.025); z-index: 2; }}
   .tile.active {{ outline: 2px solid var(--gold); outline-offset: 0; }}
   .tile img {{
-    width: 100%; aspect-ratio: 3/4; object-fit: cover; display: block;
+    width: 100%; height: auto; display: block;
   }}
   .tile-overlay {{
     position: absolute; inset: 0;

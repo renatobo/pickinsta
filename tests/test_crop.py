@@ -321,3 +321,44 @@ def test_combine_rider_motorcycle_box_keeps_best_when_counterpart_far() -> None:
     ]
     combined = selector._combine_rider_motorcycle_box(best, detections, img_w=1200, img_h=800)
     assert combined == best
+
+
+def test_wide_rider_uses_true_portrait_window_with_forward_space(tmp_path):
+    from pickinsta.pipeline.cropping import smart_crop
+
+    src = tmp_path / "profile.jpg"
+    out = tmp_path / "portrait.jpg"
+    cv2.imwrite(str(src), np.zeros((400, 800, 3), dtype=np.uint8))
+    metadata = {}
+    smart_crop(
+        src,
+        out,
+        300,
+        400,
+        meta_out=metadata,
+        detector=lambda *_args, **_kwargs: (180, 90, 400, 190, "rider_motorcycle", 0.9),
+        facing_override="right",
+    )
+    x, _, width, _ = metadata["crop_window_xywh"]
+    assert metadata["selected_candidate"] == "front_preserve"
+    assert width == 300
+    assert x > 180 and x + width > 580
+    assert cv2.imread(str(out)).shape == (400, 300, 3)
+
+
+def test_default_crop_widens_for_breathing_room(tmp_path):
+    from pickinsta.pipeline.cropping import smart_crop
+
+    src = tmp_path / "wide.jpg"
+    out = tmp_path / "result.jpg"
+    cv2.imwrite(str(src), np.zeros((400, 800, 3), dtype=np.uint8))
+    meta = {}
+    smart_crop(
+        src,
+        out,
+        meta_out=meta,
+        facing_override="right",
+        detector=lambda *_a, **_kw: (180, 90, 400, 190, "rider_motorcycle", 0.9),
+    )
+    assert meta["crop_window_xywh"] == [140, 0, 520, 400]
+    assert cv2.imread(str(out)).shape[:2] == (831, 1080)

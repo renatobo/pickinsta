@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from pickinsta.config import WorkerSettings
 from pickinsta.events import console_event
+from pickinsta.pipeline.rider_limit import foreground_rider_encoder, select_with_rider_limit
 
 print = partial(console_event, "full_pipeline")
 
@@ -30,6 +31,7 @@ def _run_pipeline_bound(
     _configure_opencv: bool = True,
     *,
     collaborators: Any,
+    max_per_rider: int | None = None,
 ):
     """
     Full pipeline: resize → deduplicate → technical score → vision score → crop → output.
@@ -47,6 +49,8 @@ def _run_pipeline_bound(
     RunTelemetry = collaborators.RunTelemetry
     resolve_worker_settings = collaborators.resolve_worker_settings
     configure_opencv_threads = collaborators.configure_opencv_threads
+    if max_per_rider is not None and max_per_rider < 1:
+        raise ValueError("max_per_rider must be positive")
     resize_for_processing = collaborators.resize_for_processing
     deduplicate = collaborators.deduplicate
     batch_technical_score = collaborators.batch_technical_score
@@ -247,9 +251,8 @@ def _run_pipeline_bound(
         )
 
     # --- Stage 4: Output top N cropped to 1080x1440 ---
-    print(f"\n✂️  Stage 4: Cropping top {top_n} to {OUTPUT_WIDTH}x{OUTPUT_HEIGHT}...")
+    print(f"\n✂️  Stage 4: Cropping top {top_n} at {OUTPUT_WIDTH}px wide...")
     out.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".pickinsta-run-", dir=out))
 
     # Also save a JSON report
     report = []
@@ -262,7 +265,6 @@ def _run_pipeline_bound(
             >= CLAUDE_MIN_CROP4X5_OUTPUT_SCORE
         ]
         if len(crop_safe) >= top_n:
-            top = crop_safe[:top_n]
             print(
                 f"  ✅ Claude crop gate: selecting images with crop_4x5 >= "
                 f"{CLAUDE_MIN_CROP4X5_OUTPUT_SCORE:g}"
@@ -272,11 +274,23 @@ def _run_pipeline_bound(
                 f"  ⚠ Claude crop gate: only {len(crop_safe)} images meet crop_4x5 >= "
                 f"{CLAUDE_MIN_CROP4X5_OUTPUT_SCORE:g}; filling remaining slots by score."
             )
-            crop_safe_ids = {id(item) for item in crop_safe}
-            fallback = [item for item in ranked if id(item) not in crop_safe_ids]
-            top = (crop_safe + fallback)[:top_n]
+        crop_safe_ids = {id(item) for item in crop_safe}
+        ranked_for_output = crop_safe + [item for item in ranked if id(item) not in crop_safe_ids]
     else:
-        top = ranked[:top_n]
+        ranked_for_output = ranked
+
+    rider_groups = {}
+    if max_per_rider is not None and ranked_for_output:
+        print(f"  Grouping foreground riders (maximum {max_per_rider} per visual group)...")
+        top, rider_groups = select_with_rider_limit(
+            ranked_for_output, top_n, max_per_rider, foreground_rider_encoder()
+        )
+        print(
+            f"  Selected {len(top)} of {top_n} requested; {sum(v is None for v in rider_groups.values())} unassigned."
+        )
+    else:
+        top = ranked_for_output[:top_n]
+    staging = Path(tempfile.mkdtemp(prefix=".pickinsta-run-", dir=out))
 
     from concurrent.futures import ThreadPoolExecutor as _TPE4
 
@@ -368,6 +382,7 @@ def _run_pipeline_bound(
             {
                 "rank": rank,
                 "filename": display_name,
+                **({"rider_group": rider_groups[item.path]} if max_per_rider is not None else {}),
                 "final_score": round(item.final_score, 4),
                 "technical_composite": round(item.technical.get("composite", 0), 4),
                 "vision_total": item.vision.get("total", 0),
@@ -431,6 +446,7 @@ def _run_pipeline_bound(
             "output_folder": out,
             "work_folder": work,
             "top_n": top_n,
+            "max_per_rider": max_per_rider,
             "scorer": scorer,
             "vision_candidates_pct": vision_candidates_pct,
             "score_all": score_all,
