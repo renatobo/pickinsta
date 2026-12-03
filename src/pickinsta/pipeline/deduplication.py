@@ -16,6 +16,7 @@ from PIL import Image
 
 from pickinsta.config import WorkerSettings, resolve_worker_settings
 from pickinsta.events import EventLevel, emit
+from pickinsta.pipeline.burst_focus import burst_subject_scores
 from pickinsta.pipeline.worker_tuning import bounded_worker_count
 
 DEDUP_THRESHOLD = 8
@@ -321,6 +322,7 @@ def deduplicate(
     threshold: int = DEDUP_THRESHOLD,
     worker_settings: WorkerSettings | None = None,
     *,
+    subject_scores_function: Callable[[list[Path]], list[float] | None] = burst_subject_scores,
     phash_function: Callable[[Path], tuple[Path, object] | None] = compute_phash,
     sharpness_function: Callable[[Path], float] = quick_sharpness,
     features_function: Callable[[Path], DedupFeatures] = compute_dedup_features,
@@ -360,9 +362,10 @@ def deduplicate(
     representative_by_path: dict[Path, Path] = {}
     hash_removed = 0
     for group in hash_groups.values():
+        scores = subject_scores_function(group) if len(group) > 1 else None
         best = (
-            group[0]
-            if len(group) == 1
+            group[max(range(len(group)), key=scores.__getitem__)]
+            if scores is not None
             else max(group, key=lambda path: sharpness_cache.get(path, 0.0))
         )
         representative_by_path.update(dict.fromkeys(group, best))
@@ -387,8 +390,11 @@ def deduplicate(
     burst_map: dict[Path, list[Path]] = {}
     burst_removed = 0
     for group in burst_groups:
-        best_path = max(group, key=lambda entry: entry[3])[0]
         paths = [entry[0] for entry in group]
+        scores = subject_scores_function(paths) if len(paths) > 1 else None
+        if scores is None:
+            scores = [entry[3] for entry in group]
+        best_path = paths[max(range(len(paths)), key=scores.__getitem__)]
         unique.append(best_path)
         if len(paths) > 1:
             burst_map[best_path] = paths

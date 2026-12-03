@@ -9,7 +9,7 @@
 ## What It Does
 
 - Resizes source images into a work area so later stages are faster and consistent.
-- Collapses near-duplicate burst sequences to the best representative image.
+- Picks burst representatives by rider-and-bike sharpness when a reliable detection and matching subject features are available in every frame. It compares the detected regions at a common scale. Otherwise the entire group uses whole-frame sharpness. The full pipeline can subsequently select a different frame on overall technical quality.
 - Scores technical quality with OpenCV-based metrics such as sharpness, lighting, composition, and clutter.
 - Applies a vision scorer:
   - `clip`: local, free, zero API cost
